@@ -515,6 +515,35 @@ func (tspc *tailscaleSharedPacketConn) Destruct() error {
 	return tspc.Close()
 }
 
+// SetReadBuffer and SetWriteBuffer forward to the wrapped conn when it can
+// actually size a buffer, and otherwise report success.
+//
+// The forwarding half matters for the case where tsnet is not in the path:
+// on a platform where the underlying conn is a real *net.UDPConn, the buffer
+// request is meaningful and should reach it. The no-op half covers the common
+// case here: tsnet terminates UDP inside gVisor, whose gonet.UDPConn has no
+// buffer-sizing methods at all, so there is no socket to size.
+//
+// Returning nil instead of an error when nothing can be done is deliberate.
+// quic-go treats an error from these probes as a failure worth logging, and
+// logs "connection doesn't allow setting of receive buffer size" on every
+// HTTP/3 listener bound to a Tailscale address. That warning cannot be acted
+// on from this side: gVisor queues are sized through Tailscale's own transport
+// options, not SO_RCVBUF. Silence is the honest answer.
+func (tspc *tailscaleSharedPacketConn) SetReadBuffer(n int) error {
+	if c, ok := tspc.PacketConn.(interface{ SetReadBuffer(int) error }); ok {
+		return c.SetReadBuffer(n)
+	}
+	return nil
+}
+
+func (tspc *tailscaleSharedPacketConn) SetWriteBuffer(n int) error {
+	if c, ok := tspc.PacketConn.(interface{ SetWriteBuffer(int) error }); ok {
+		return c.SetWriteBuffer(n)
+	}
+	return nil
+}
+
 // tailscaleFakeClosePacketConn is similar to tailscaleFakeCloseListener but for packet connections
 type tailscaleFakeClosePacketConn struct {
 	closed atomic.Bool
@@ -546,6 +575,28 @@ func (tfcpc *tailscaleFakeClosePacketConn) Close() error {
 
 func (tfcpc *tailscaleFakeClosePacketConn) Unwrap() net.PacketConn {
 	return tfcpc.PacketConn
+}
+
+// SetReadBuffer implements the interface quic-go probes for when setting up
+// QUIC listeners. quic-go's setReceiveBuffer asserts on
+// `interface{ SetReadBuffer(int) error }` and, when the assertion fails, logs
+//
+//	connection doesn't allow setting of receive buffer size. Not a *net.UDPConn?
+//
+// on every HTTP/3 listener. That message never named the real prerequisite: the
+// assertion is on the method set, not on the concrete type.
+//
+// Delegating to the embedded conn is what makes this correct rather than merely
+// quiet. See the comment on tailscaleSharedPacketConn above for why the
+// delegation usually resolves to a no-op here.
+func (tfcpc *tailscaleFakeClosePacketConn) SetReadBuffer(n int) error {
+	return tfcpc.tailscaleSharedPacketConn.SetReadBuffer(n)
+}
+
+// SetWriteBuffer is the send-side counterpart; quic-go probes it from
+// setSendBuffer with the same assertion pattern.
+func (tfcpc *tailscaleFakeClosePacketConn) SetWriteBuffer(n int) error {
+	return tfcpc.tailscaleSharedPacketConn.SetWriteBuffer(n)
 }
 
 // tsnetMuxTransport is an [http.RoundTripper] that sends requests to the LocalAPI
