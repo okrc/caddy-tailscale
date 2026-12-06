@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 
 	"github.com/caddyserver/caddy/v2"
@@ -17,6 +18,7 @@ import (
 	"github.com/caddyserver/caddy/v2/modules/caddytls"
 	"github.com/mholt/caddy-l4/layer4"
 	"github.com/mholt/caddy-l4/modules/l4proxy"
+	"go.uber.org/zap"
 )
 
 // layer4.go contains the Layer4 module.
@@ -32,6 +34,14 @@ type Handler struct {
 
 	node   *tailscaleNode
 	tlsCfg *tls.Config // built during Provision from Upstream.TLS
+	logger *zap.Logger
+
+	// holdsNode records whether Provision successfully took a reference on
+	// the node in the usage pool. Caddy calls Cleanup after a failed
+	// Provision, so deleting unconditionally would decrement a reference
+	// this handler never took and could shut down a node still in use by a
+	// listener.
+	holdsNode bool
 
 	// Upstreams is the list of backends to proxy to.
 	Upstream l4proxy.Upstream `json:"upstream"`
@@ -146,7 +156,25 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 }
 
 func (h *Handler) Handle(ctx *layer4.Connection, _ layer4.Handler) error {
-	up, err := h.node.Dial(ctx.Context, ctx.LocalAddr().Network(), h.Upstream.String())
+	if h.node == nil {
+		// Provision did not complete. A nil dereference here would panic the
+		// connection goroutine and, for a layer4 listener, could take down
+		// every connection sharing that listener. Fail this one connection.
+		return fmt.Errorf("l4 handler %q is not provisioned", h.Name)
+	}
+
+	network := ctx.LocalAddr().Network()
+	if h.tlsCfg != nil && !strings.HasPrefix(network, "tcp") {
+		// TLS over a datagram stream is not a thing: tls.Client writes a
+		// record layer onto a connection that will not preserve message
+		// boundaries or deliver a reliable byte stream. The handshake would
+		// hang or fail in a way that looks like a network fault. Refuse it
+		// explicitly instead.
+		return fmt.Errorf("l4 handler: tls upstream is not supported for %q connections; "+
+			"terminate TLS upstream of the proxy or use a tcp listener", network)
+	}
+
+	up, err := h.node.Dial(ctx.Context, network, h.Upstream.String())
 	if err != nil {
 		return err
 	}
@@ -160,7 +188,7 @@ func (h *Handler) Handle(ctx *layer4.Connection, _ layer4.Handler) error {
 
 	wg.Go(func() {
 		if _, err := io.Copy(ctx, up); err != nil {
-			h.node.Server.Logf("l4 proxy: upstream->client copy error: %v", err)
+			h.logf("upstream->client copy error: %v", err)
 		}
 		if cw, ok := ctx.Conn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
@@ -168,7 +196,7 @@ func (h *Handler) Handle(ctx *layer4.Connection, _ layer4.Handler) error {
 	})
 
 	if _, err := io.Copy(up, ctx); err != nil {
-		h.node.Server.Logf("l4 proxy: client->upstream copy error: %v", err)
+		h.logf("client->upstream copy error: %v", err)
 	}
 	if cw, ok := up.(interface{ CloseWrite() error }); ok {
 		_ = cw.CloseWrite()
@@ -180,9 +208,67 @@ func (h *Handler) Handle(ctx *layer4.Connection, _ layer4.Handler) error {
 	return nil
 }
 
-func (h *Handler) Provision(ctx caddy.Context) error {
-	if len(h.Upstream.Dial) == 0 {
+// logf reports per-connection relay errors. These are the only signal that
+// a tunnel is failing, so they go through the handler's own logger at warn
+// level: the node's Logf is wired to debug (module.go's tsnet.Server Logf ->
+// logger.Debugf), which leaves nothing visible in a normal deployment.
+func (h *Handler) logf(format string, args ...any) {
+	if h.logger != nil {
+		h.logger.Warn(fmt.Sprintf(format, args...))
+	}
+}
+
+// validateL4Upstream checks that the configured dial targets describe exactly
+// one address this handler can relay to.
+//
+// This handler relays one client connection to exactly one upstream
+// connection, and Handle hands Upstream.String() to Dial as a single address.
+// Two failure shapes therefore have to be rejected up front:
+//
+//   - more than one entry in Dial, which is semantically unsupported here
+//     because a 1:1 relay has no peer-selection step, and
+//   - a single entry that is not a usable dial target. The Caddyfile
+//     tokenizer keeps "a:5432,b:5432" as one string rather than splitting it,
+//     so a length check alone passes while the value can never resolve.
+//
+// Both would otherwise surface per-connection as DNS failures that point
+// nowhere near the actual configuration error.
+func validateL4Upstream(dial []string) error {
+	if len(dial) == 0 {
 		return fmt.Errorf("l4 handler: upstream address is required")
+	}
+	if len(dial) > 1 {
+		return fmt.Errorf("l4 handler: exactly one upstream address is supported, got %d (%s); "+
+			"use layer4's load_balancing for failover or balancing",
+			len(dial), strings.Join(dial, ","))
+	}
+
+	addr := dial[0]
+	if strings.Contains(addr, ",") {
+		return fmt.Errorf("l4 handler: upstream %q contains multiple addresses; "+
+			"exactly one is supported, use layer4's load_balancing for more", addr)
+	}
+	na, err := caddy.ParseNetworkAddress(addr)
+	if err != nil {
+		return fmt.Errorf("l4 handler: invalid upstream address %q: %v", addr, err)
+	}
+	if na.PortRangeSize() != 1 {
+		return fmt.Errorf("l4 handler: upstream %q uses a port range; exactly one port is supported", addr)
+	}
+	// ParseNetworkAddress defaults a missing port to 0, and a port of 0 still
+	// reports a range size of one, so an address like "100.64.0.5" would pass
+	// the checks above and then dial port 0. There is no meaningful default
+	// port for a relay to invent on the operator's behalf.
+	if na.StartPort == 0 {
+		return fmt.Errorf("l4 handler: upstream %q has no port; specify host:port", addr)
+	}
+	return nil
+}
+
+func (h *Handler) Provision(ctx caddy.Context) error {
+	h.logger = ctx.Logger(h)
+	if err := validateL4Upstream(h.Upstream.Dial); err != nil {
+		return err
 	}
 
 	node, err := getNode(ctx, h.Name)
@@ -190,6 +276,9 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 		return err
 	}
 	h.node = node
+	// Record the reference immediately: any error below still leads to a
+	// Cleanup call, which must release exactly this one reference.
+	h.holdsNode = true
 
 	if h.Upstream.TLS != nil {
 		tlsCfg, err := h.Upstream.TLS.MakeTLSClientConfig(ctx)
@@ -211,6 +300,10 @@ func (h *Handler) Provision(ctx caddy.Context) error {
 }
 
 func (h *Handler) Cleanup() error {
+	if !h.holdsNode {
+		return nil
+	}
+	h.holdsNode = false
 	// Decrement usage count of this node.
 	_, err := nodes.Delete(h.Name)
 	return err
