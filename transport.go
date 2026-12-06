@@ -6,6 +6,8 @@ package tscaddy
 // transport.go contains the Transport module.
 
 import (
+	"crypto/tls"
+	"fmt"
 	"net/http"
 
 	"github.com/caddyserver/caddy/v2"
@@ -25,12 +27,20 @@ type Transport struct {
 
 	node *tailscaleNode
 
+	// holdsNode records whether Provision successfully took a reference on
+	// the node in the usage pool. Cleanup is called by Caddy even when
+	// Provision failed (see caddy.Context.loadModule: a Provisioner error
+	// triggers Cleanup to release dangling state), so deleting
+	// unconditionally would decrement a reference this module never took and
+	// could tear down a node that a listener is still using.
+	holdsNode bool
+
 	// A non-nil TLS config enables TLS.
 	TLS *reverseproxy.TLSConfig `json:"tls,omitempty"`
 
 	// rt is the http.RoundTripper used for requests.
-	// Set during Provision; may differ from node.HTTPClient().Transport
-	// when custom TLS settings (e.g. InsecureSkipVerify) are configured.
+	// Set during Provision; a private clone of the tsnet transport so custom
+	// TLS settings (e.g. InsecureSkipVerify) do not leak into the node.
 	rt http.RoundTripper
 }
 
@@ -131,36 +141,58 @@ func (t *Transport) Provision(ctx caddy.Context) error {
 	if err != nil {
 		return err
 	}
+	// From here on Provision holds a node reference. Record it immediately so
+	// that an error below still results in exactly one delete in Cleanup.
+	t.holdsNode = true
 
-	tsTransport := t.node.HTTPClient().Transport
-	t.rt = tsTransport
+	// Build our own transport rather than borrowing the one from
+	// node.HTTPClient(). That client's Transport is dialed through the
+	// Tailscale node, which is what we want, but it is a shared object
+	// exposed by tsnet: mutating its TLSClientConfig in place would affect
+	// every other user of that client and would depend on tsnet handing out
+	// a fresh transport on each call. Take a private copy instead.
+	base, ok := t.node.HTTPClient().Transport.(*http.Transport)
+	if !ok {
+		return fmt.Errorf("tailscale node returned an unexpected transport type %T",
+			t.node.HTTPClient().Transport)
+	}
+	httpTransport := base.Clone()
 
-	// Apply custom TLS configuration to the transport if set.
 	if t.TLS != nil {
-		httpTransport, ok := tsTransport.(*http.Transport)
-		if !ok {
-			return nil
-		}
-
 		// MakeTLSClientConfig handles InsecureSkipVerify, ServerName,
 		// and CARaw (custom CA pool via tls_trust_pool).
 		tlsCfg, err := t.TLS.MakeTLSClientConfig(ctx)
 		if err != nil {
 			return err
 		}
+		if tlsCfg == nil {
+			tlsCfg = new(tls.Config)
+		}
 		httpTransport.TLSClientConfig = tlsCfg
 	}
 
+	t.rt = httpTransport
 	return nil
 }
 
 func (t *Transport) Cleanup() error {
+	if !t.holdsNode {
+		return nil
+	}
+	t.holdsNode = false
 	// Decrement usage count of this node.
 	_, err := nodes.Delete(t.Name)
 	return err
 }
 
 func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.rt == nil {
+		// Provision did not complete, so there is no transport to use.
+		// Returning an error beats a nil-pointer panic inside a request
+		// handler, which would take down the whole site rather than just
+		// this route.
+		return nil, fmt.Errorf("tailscale transport %q is not provisioned", t.Name)
+	}
 	if req.URL.Scheme == "" {
 		if t.TLSEnabled() {
 			req.URL.Scheme = "https"
@@ -172,13 +204,18 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 // TLSEnabled returns true if TLS is enabled.
-func (h Transport) TLSEnabled() bool {
-	return h.TLS != nil
+//
+// Pointer receiver to match EnableTLS: the two are called through the same
+// reverseproxy.TLSTransport interface on the same instance, and a value
+// receiver here would silently ignore any field this method were ever
+// extended to write.
+func (t *Transport) TLSEnabled() bool {
+	return t.TLS != nil
 }
 
 // EnableTLS enables TLS on the transport.
-func (h *Transport) EnableTLS(config *reverseproxy.TLSConfig) error {
-	h.TLS = config
+func (t *Transport) EnableTLS(config *reverseproxy.TLSConfig) error {
+	t.TLS = config
 	return nil
 }
 
